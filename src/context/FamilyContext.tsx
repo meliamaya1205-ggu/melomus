@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useRef, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { AppCustomizationConfig, ModuleKey } from '../types/config';
 import { FamilyMember, ActiveProfileId } from '../types/family';
 import { Task } from '../types/tasks';
@@ -291,7 +291,7 @@ export const FamilyProvider: React.FC<{ children: ReactNode }> = ({ children }) 
 
   // Auth & Co-administration (Phase 2)
   const getInitialInviteToken = () => {
-    if (typeof window === 'undefined') return null;
+    if (typeof window === 'undefined' || location.pathname.startsWith('/kids') || location.hash.startsWith('#/kids')) return null;
     const params = new URLSearchParams(window.location.search);
     let token = params.get('vincular') || params.get('token') || params.get('invite') || params.get('invite_token') || null;
     if (!token && window.location.hash) {
@@ -335,18 +335,19 @@ export const FamilyProvider: React.FC<{ children: ReactNode }> = ({ children }) 
     }
   };
 
-  const isSyncingFromRemoteRef = useRef(false);
 
   // Sync Supabase Auth session on mount and initialize Realtime cloud session
   useEffect(() => {
+    let disposed = false;
     authService.getCurrentUser().then(async (user) => {
+      if (disposed) return;
       if (user) {
         setAuthenticatedUser(user);
         setActiveProfileId(user.relationship);
         if (authService.isConfigured()) {
           dataServiceManager.useCloudSync();
           setDataMode('cloud_sync');
-          const family = dataService.getFamilyAccount() || {
+          const family = {
             id: user.familyId,
             name: 'Nuestra Familia',
             isBothCoAdminsActive: true,
@@ -354,11 +355,7 @@ export const FamilyProvider: React.FC<{ children: ReactNode }> = ({ children }) 
           };
           if (dataService.initCloudSession) {
             const cloudState = await dataService.initCloudSession(user, family);
-            isSyncingFromRemoteRef.current = true;
             setState(cloudState);
-            setTimeout(() => {
-              isSyncingFromRemoteRef.current = false;
-            }, 60);
           }
         }
 
@@ -396,7 +393,7 @@ export const FamilyProvider: React.FC<{ children: ReactNode }> = ({ children }) 
           setActiveProfileId(user.relationship);
           dataServiceManager.useCloudSync();
           setDataMode('cloud_sync');
-          const family = dataService.getFamilyAccount() || {
+          const family = {
             id: user.familyId,
             name: 'Nuestra Familia',
             isBothCoAdminsActive: true,
@@ -404,21 +401,19 @@ export const FamilyProvider: React.FC<{ children: ReactNode }> = ({ children }) 
           };
           if (dataService.initCloudSession) {
             const cloudState = await dataService.initCloudSession(user, family);
-            isSyncingFromRemoteRef.current = true;
             setState(cloudState);
-            setTimeout(() => {
-              isSyncingFromRemoteRef.current = false;
-            }, 60);
           }
         } else {
           dataService.disconnectRealtime?.();
           dataServiceManager.useLocalDemo();
+          setState(dataService.loadFullState());
+          setActiveNotifications([]);
           setDataMode('local_demo');
         }
         setIsAuthLoading(false);
       });
 
-      return () => unsubscribe();
+      return () => { disposed = true; unsubscribe(); };
     }
   }, []);
 
@@ -426,14 +421,10 @@ export const FamilyProvider: React.FC<{ children: ReactNode }> = ({ children }) 
   useEffect(() => {
     if (dataService.onRemoteChange) {
       const unsub = dataService.onRemoteChange((key, data, meta) => {
-        isSyncingFromRemoteRef.current = true;
         setState((prev) => ({
           ...prev,
           [key]: data,
         }));
-        setTimeout(() => {
-          isSyncingFromRemoteRef.current = false;
-        }, 60);
 
         // Inbound notifications for actions authored by the other adult
         if (meta?.authorId && authenticatedUser && meta.authorId !== authenticatedUser.id && meta.eventType !== 'DELETE') {
@@ -587,12 +578,12 @@ export const FamilyProvider: React.FC<{ children: ReactNode }> = ({ children }) 
   };
 
   const handleAuthSuccess = async (user: AuthUser) => {
-    setAuthenticatedUser(user);
+    setIsAuthLoading(true);
     setActiveProfileId(user.relationship);
     if (authService.isConfigured()) {
       dataServiceManager.useCloudSync();
       setDataMode('cloud_sync');
-      const family = dataService.getFamilyAccount() || {
+      const family = {
         id: user.familyId,
         name: 'Nuestra Familia',
         isBothCoAdminsActive: true,
@@ -600,13 +591,11 @@ export const FamilyProvider: React.FC<{ children: ReactNode }> = ({ children }) 
       };
       if (dataService.initCloudSession) {
         const cloudState = await dataService.initCloudSession(user, family);
-        isSyncingFromRemoteRef.current = true;
         setState(cloudState);
-        setTimeout(() => {
-          isSyncingFromRemoteRef.current = false;
-        }, 60);
       }
     }
+    setAuthenticatedUser(user);
+    setIsAuthLoading(false);
     setInviteToken(null);
     setAuthModalOpen(false);
     if (typeof window !== 'undefined') {
@@ -624,97 +613,101 @@ export const FamilyProvider: React.FC<{ children: ReactNode }> = ({ children }) 
 
   // Save changes to storage whenever relevant state updates (with remote echo-loop guard)
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('config', state.config);
   }, [state.config]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('members', state.members);
   }, [state.members]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('tasks', state.tasks);
   }, [state.tasks]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('events', state.events);
   }, [state.events]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('appointments', state.appointments);
   }, [state.appointments]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
+    dataService.saveStateKey('homeAreas', state.homeAreas);
+  }, [state.homeAreas]);
+  useEffect(() => {
+    if (isAuthLoading) return;
     dataService.saveStateKey('shoppingItems', state.shoppingItems);
   }, [state.shoppingItems]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('cleaningTasks', state.cleaningTasks);
   }, [state.cleaningTasks]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('maintenanceTasks', state.maintenanceTasks);
   }, [state.maintenanceTasks]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('habits', state.habits);
   }, [state.habits]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('rewards', state.rewards);
   }, [state.rewards]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('pointsHistory', state.pointsHistory);
   }, [state.pointsHistory]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('incomes', state.incomes);
   }, [state.incomes]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('expenses', state.expenses);
   }, [state.expenses]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('bills', state.bills);
   }, [state.bills]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('debts', state.debts);
   }, [state.debts]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('budgets', state.budgets);
   }, [state.budgets]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('goals', state.goals);
   }, [state.goals]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('resetMissions', state.resetMissions);
   }, [state.resetMissions]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     if (state.resetSession !== undefined) {
       dataService.saveStateKey('resetSession', state.resetSession);
     }
@@ -751,72 +744,72 @@ export const FamilyProvider: React.FC<{ children: ReactNode }> = ({ children }) 
   }, [state.resetSession?.status, state.resetSession?.endsAt]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('medications', state.medications);
   }, [state.medications]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('doseLogs', state.doseLogs);
   }, [state.doseLogs]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('pediatricQueries', state.pediatricQueries);
   }, [state.pediatricQueries]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('vaccineRecords', state.vaccineRecords);
   }, [state.vaccineRecords]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('coupleCheckIns', state.coupleCheckIns);
   }, [state.coupleCheckIns]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('coupleConversations', state.coupleConversations);
   }, [state.coupleConversations]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('coupleDates', state.coupleDates);
   }, [state.coupleDates]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('coupleGestures', state.coupleGestures);
   }, [state.coupleGestures]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('coupleAgreements', state.coupleAgreements);
   }, [state.coupleAgreements]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('coupleSpiritualItems', state.coupleSpiritualItems);
   }, [state.coupleSpiritualItems]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('cuquiTimeSessions', state.cuquiTimeSessions);
   }, [state.cuquiTimeSessions]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('coupleMemories', state.coupleMemories);
   }, [state.coupleMemories]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('reminders', state.reminders);
   }, [state.reminders]);
 
   useEffect(() => {
-    if (isSyncingFromRemoteRef.current) return;
+    if (isAuthLoading) return;
     dataService.saveStateKey('notificationPreferences', state.notificationPreferences);
   }, [state.notificationPreferences]);
 

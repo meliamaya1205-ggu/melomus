@@ -17,6 +17,12 @@ export const KidsAppView: React.FC<KidsAppViewProps> = ({ onExitToAdult }) => {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    const lock = () => { if (document.hidden) setIsAuthenticated(false) };
+    document.addEventListener('visibilitychange', lock);
+    return () => document.removeEventListener('visibilitychange', lock);
+  }, []);
+
   // Check URL query parameters and local device auth on mount
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -97,7 +103,7 @@ export const KidsAppView: React.FC<KidsAppViewProps> = ({ onExitToAdult }) => {
   };
 
   // 1. Loading check
-  if (deviceStatus === 'checking') {
+  if (!inviteToken && deviceStatus === 'checking') {
     return (
       <div className="min-h-screen bg-gradient-to-b from-purple-950 via-indigo-950 to-stone-950 text-white flex flex-col items-center justify-center p-6 space-y-4">
         <RefreshCw className="w-10 h-10 text-amber-400 animate-spin" />
@@ -225,6 +231,14 @@ export const KidsAppView: React.FC<KidsAppViewProps> = ({ onExitToAdult }) => {
             </p>
           </div>
 
+          <form onSubmit={event => {
+            event.preventDefault();
+            const value = String(new FormData(event.currentTarget).get('link') || '').trim();
+            if (value) setInviteToken(value);
+          }}>
+            <input required name="link" aria-label="Enlace infantil" placeholder="Pega el enlace de Kids" className="w-full rounded-xl p-3 text-stone-800 bg-white" />
+            <button type="submit" className="mt-3 font-bold text-amber-300">Continuar</button>
+          </form>
           <div className="bg-white/5 border border-white/10 rounded-2xl p-4 text-left space-y-2 text-xs text-purple-200/90">
             <p className="font-bold text-white flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-emerald-400" />

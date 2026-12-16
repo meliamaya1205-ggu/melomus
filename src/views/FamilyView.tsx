@@ -1,3 +1,4 @@
+import { linkOrigin } from '../services/links';
 import React, { useState, useEffect } from 'react';
 import { useFamily } from '../context/FamilyContext';
 import { Avatar } from '../components/common/Avatar';
@@ -224,7 +225,7 @@ export const FamilyView: React.FC = () => {
     try {
       const res = await parentKidService.createKidDeviceInvite(inviteChild.id, deviceHint.trim());
       if (res.success && res.token) {
-        const fullLink = `${window.location.origin}/kids?token=${res.token}`;
+        const fullLink = `${linkOrigin}/kids#/?token=${encodeURIComponent(res.token)}`;
         setGeneratedInvite({
           token: res.token,
           expiresAt: res.expiresAt || '',

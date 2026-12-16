@@ -26,6 +26,12 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   onSignIn,
   onClaimInvite,
 }) => {
+  const [installer,setInstaller] = useState<(Event & {prompt:()=>Promise<void>}) | null>(null);
+  React.useEffect(() => {
+    const ready = (event:Event) => {event.preventDefault(); setInstaller(event as Event & {prompt:()=>Promise<void>});};
+    window.addEventListener('beforeinstallprompt',ready);
+    return () => window.removeEventListener('beforeinstallprompt',ready);
+  },[]);
   const [currentView, setCurrentView] = useState<AuthScreenView>(
     inviteToken ? 'claim_invite' : initialView
   );
@@ -153,6 +159,11 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
             <span>Iniciar sesión</span>
           </button>
 
+          <button type="button" className="text-sm font-bold text-purple-700 py-2"
+            onClick={() => { location.hash = '/kids'; location.reload() }}
+            >Vincular MELOMUS Kids</button>
+          {installer && <button type="button" className="text-sm font-bold text-amber-700 py-2"
+            onClick={() => { void installer.prompt(); setInstaller(null); }}>Instalar MELOMUS</button>}
           {/* 3. OPCIÓN DISCRETA: Me invitaron a una familia */}
           <div className="pt-2">
             <button

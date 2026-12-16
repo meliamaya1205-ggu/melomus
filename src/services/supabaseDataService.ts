@@ -1,3 +1,5 @@
+import { changes, visible } from './familySync';
+import { selectCache } from './storageService';
 import { supabase, isSupabaseConfigured } from './supabaseClient';
 import { FullAppState, storageService } from './storageService';
 import { AuthUser, FamilyAccount, DataMode, CoAdminLinkPayload } from '../types/auth';
@@ -17,39 +19,7 @@ import { ProfileThemePreference } from '../types/theme';
 import { IDataService } from './dataAdapter';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { outboxService } from './outboxService';
-import {
-  initialMembers,
-  initialTasks,
-  initialEvents,
-  initialHabits,
-  initialExpenses,
-  initialIncomes,
-  initialBills,
-  initialDebts,
-  initialBudgets,
-  initialGoals,
-  initialAppointments,
-  initialMedications,
-  initialDoseLogs,
-  initialPediatricQueries,
-  initialVaccines,
-  initialShoppingItems,
-  initialCleaningTasks,
-  initialMaintenanceTasks,
-  initialResetMissions,
-  initialCoupleCheckIns,
-  initialCoupleConversations,
-  initialCoupleDates,
-  initialCoupleGestures,
-  initialCoupleAgreements,
-  initialCoupleSpiritualItems,
-  initialCuquiTimeSessions,
-  initialCoupleMemories,
-  initialRewards,
-  initialPointsHistory,
-  initialConfig,
-  initialNotificationPreferences,
-} from './seedData';
+import { initialMembers } from './seedData';
 
 export type RemoteChangeCallback = <K extends keyof FullAppState>(
   key: K,
@@ -88,18 +58,16 @@ export class SupabaseDataService implements IDataService {
   
   // Track recently saved local mutation timestamps and ids to avoid echo loops
   private recentLocalMutations: Map<string, number> = new Map();
-  // Debounce timers for batched saving
-  private debounceTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+
 
   constructor() {
     this.cachedState = storageService.loadFullState();
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('online', () => {
-        if (this.familyId) {
-          this.flushOutbox();
-        }
-      });
+      const refresh = () => { if (!document.hidden && this.familyId) void this.reconcile(); };
+      window.addEventListener('online', refresh);
+      window.addEventListener('focus', refresh);
+      window.setInterval(refresh, 90000);
     }
   }
 
@@ -108,11 +76,12 @@ export class SupabaseDataService implements IDataService {
   // ----------------------------------------------------------------------------
 
   public loadFullState(): FullAppState {
-    return this.cachedState;
+    return { ...this.cachedState };
   }
 
   public saveStateKey<K extends keyof FullAppState>(key: K, data: FullAppState[K]): void {
-    // 1. Update memory cache immediately
+    const before = this.cachedState[key];
+    if (before === data || JSON.stringify(before) === JSON.stringify(data)) return;
     this.cachedState[key] = data;
 
     // 2. Persist to localStorage immediately for offline resilience
@@ -120,7 +89,7 @@ export class SupabaseDataService implements IDataService {
 
     // 3. If connected to Supabase family session, push to cloud asynchronously
     if (this.familyId && isSupabaseConfigured() && supabase) {
-      this.scheduleCloudPush(key, data);
+      this.scheduleCloudPush(key, data, before);
     }
   }
 
@@ -136,7 +105,7 @@ export class SupabaseDataService implements IDataService {
   public importJSON(jsonString: string): FullAppState | null {
     const imported = storageService.importJSON(jsonString);
     if (imported) {
-      this.cachedState = imported;
+
       if (this.familyId) {
         // Push imported state to cloud
         for (const k of Object.keys(imported) as (keyof FullAppState)[]) {
@@ -182,32 +151,46 @@ export class SupabaseDataService implements IDataService {
    * updates local cache and subscribes to Realtime.
    */
   public async initCloudSession(user: AuthUser, family: FamilyAccount): Promise<FullAppState> {
+    this.disconnectRealtime();
+    const generation = this.generation;
+    family = {...family, id: user.familyId};
+    selectCache(user.familyId + '_' + user.id);
+    this.cachedState = storageService.loadFullState();
     this.currentUser = user;
     this.familyAccount = family;
     this.familyId = family.id;
     this.mode = 'cloud_sync';
 
     if (!isSupabaseConfigured() || !supabase) {
-      return this.cachedState;
+      return this.loadFullState();
     }
 
     try {
-      // 1. Fetch remote data from Supabase
+      await this.flushOutbox();
+      if (generation !== this.generation) return this.loadFullState();
       const remoteState = await this.fetchRemoteState(family.id, user.id);
 
-      // 2. Check if this is a brand new family (0 tasks, 0 events, 0 members)
-      const isNewFamily = remoteState.members.length === 0 && remoteState.tasks.length === 0;
+      if (generation !== this.generation) return this.loadFullState();
+      // Ensure the authenticated adult has a member row without replacing existing data.
+      const isNewFamily = !remoteState.members.some(member => member.id === user.relationship);
 
       if (isNewFamily) {
         // Seed initial family data into Supabase
         await this.seedNewFamilyData(family.id, user);
         // Refresh state after seeding
         const seededState = await this.fetchRemoteState(family.id, user.id);
+        if (generation !== this.generation) return this.loadFullState();
         this.cachedState = seededState;
       } else {
         this.cachedState = remoteState;
       }
 
+      const pendingItems = await outboxService.getAll(this.scope);
+      if (generation !== this.generation) return this.loadFullState();
+      if (pendingItems.length) {
+        const local = storageService.loadFullState();
+        for (const item of pendingItems) Object.assign(this.cachedState, {[item.key]: local[item.key as keyof FullAppState]});
+      }
       // 3. Cache in localStorage as offline fallback
       for (const k of Object.keys(this.cachedState) as (keyof FullAppState)[]) {
         storageService.saveStateKey(k, this.cachedState[k]);
@@ -221,11 +204,11 @@ export class SupabaseDataService implements IDataService {
 
       const pending = outboxService.getPendingCount();
       outboxService.setStatus(pending > 0 ? 'pending' : 'synced');
-      return this.cachedState;
+      return this.loadFullState();
     } catch (err) {
       console.warn('[SupabaseDataService] Error cargando estado desde la nube, usando cache local:', err);
       outboxService.setStatus('error');
-      return this.cachedState;
+      return this.loadFullState();
     }
   }
 
@@ -242,7 +225,40 @@ export class SupabaseDataService implements IDataService {
   /**
    * Unsubscribe from Supabase Realtime
    */
+  private refreshing = false;
+  private async reconcile() {
+    if (this.refreshing || !navigator.onLine || !this.currentUser || !this.familyId) return;
+    const generation = this.generation;
+    const snapshot = {...this.cachedState};
+    this.refreshing = true;
+    try {
+      await this.flushOutbox();
+      if (generation !== this.generation || (await outboxService.getAll(this.scope)).length) return;
+      const fresh = await this.fetchRemoteState(this.familyId, this.currentUser.id);
+      if (generation !== this.generation) return;
+      for (const key of Object.keys(fresh) as (keyof FullAppState)[]) {
+        if (snapshot[key] === this.cachedState[key] && JSON.stringify(snapshot[key]) !== JSON.stringify(fresh[key]))
+          this.notifyListeners(key, fresh[key]);
+      }
+    } catch { outboxService.setStatus('error'); }
+    finally { this.refreshing = false; }
+  }
+
+  private generation = 0;
+  private queue = Promise.resolve();
+  private get scope() { return this.familyId + ':' + this.currentUser?.id; }
+
   public disconnectRealtime(): void {
+    this.generation++;
+    this.currentUser = null;
+    this.familyAccount = null;
+    this.familyId = null;
+    selectCache();
+    this.recentLocalMutations.clear();
+    this.detach();
+  }
+
+  private detach() {
     if (this.realtimeChannel && supabase) {
       supabase.removeChannel(this.realtimeChannel);
       this.realtimeChannel = null;
@@ -253,29 +269,13 @@ export class SupabaseDataService implements IDataService {
   // Cloud Push & Debounce
   // ----------------------------------------------------------------------------
 
-  private scheduleCloudPush<K extends keyof FullAppState>(key: K, data: FullAppState[K]): void {
-    const timerKey = String(key);
-    const existingTimer = this.debounceTimers.get(timerKey);
-    if (existingTimer) {
-      clearTimeout(existingTimer);
-    }
-
-    // 1. Immediately enqueue in persistent Outbox
-    if (this.familyId) {
-      outboxService.enqueue(this.familyId, timerKey, data);
-    }
-
-    // Debounce fast successive changes by 150ms
-    const timer = setTimeout(async () => {
-      this.debounceTimers.delete(timerKey);
-      try {
-        await this.pushKeyToSupabase(key, data);
-      } catch {
-        // Error recorded in outboxService and syncStatus updated
-      }
-    }, 150);
-
-    this.debounceTimers.set(timerKey, timer);
+  private scheduleCloudPush<K extends keyof FullAppState>(key: K, data: FullAppState[K], before: FullAppState[K]) {
+    const scope = this.scope;
+    const delta = Array.isArray(before) && Array.isArray(data)
+      ? changes(before as any[], data as any[]) : {changed:data, removed:[]};
+    void outboxService.enqueue(scope, String(key), delta).then(() => {
+      if (scope === this.scope) return this.flushOutbox();
+    });
   }
 
   /**
@@ -291,12 +291,12 @@ export class SupabaseDataService implements IDataService {
   /**
    * Pushes a specific state slice to the corresponding Supabase PostgreSQL table
    */
-  public async pushKeyToSupabase<K extends keyof FullAppState>(key: K, data: FullAppState[K]): Promise<boolean> {
+  public async pushKeyToSupabase<K extends keyof FullAppState>(key: K, data: FullAppState[K], removed: string[] = [], operation?: string): Promise<boolean> {
     if (!this.familyId || !supabase) return false;
     const familyId = this.familyId;
     const currentUserId = this.currentUser?.id;
     const now = new Date().toISOString();
-    const opId = `op_${familyId}_${String(key)}`;
+    const opId = operation ?? `op_${familyId}_${String(key)}`;
 
     // Offline check: do not attempt network request, preserve in Outbox
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -308,12 +308,18 @@ export class SupabaseDataService implements IDataService {
 
     try {
       switch (key) {
+        case 'reminders': {
+          if (removed.length) await this.checkSupabase(supabase.from('family_reminders').delete().eq('family_id',familyId).in('id',removed));
+          const rows = (data as FullAppState['reminders']).map(item => ({
+            id:item.id, family_id:familyId, is_private:!!item.isPrivate, created_by_user_id:currentUserId, data:item
+          }));
+          if (rows.length) await this.checkSupabase(supabase.from('family_reminders').upsert(rows,{onConflict:'family_id,id'}));
+          break;
+        }
         case 'tasks': {
           const tasks = data as unknown as Task[];
-          if (tasks.length === 0) {
-            await this.checkSupabase(supabase.from('tasks').delete().eq('family_id', familyId));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('tasks').delete().eq('family_id', familyId).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = tasks.map((t) => {
             this.recentLocalMutations.set(`task_${t.id}`, Date.now());
             return {
@@ -326,6 +332,7 @@ export class SupabaseDataService implements IDataService {
               priority: t.priority || 'medium',
               status: t.status || 'pending',
               due_date: t.date || null,
+              points_reward: t.pointsReward ?? 5,
               created_by: t.responsibleId || 'family',
               created_by_user_id: currentUserId,
               data: t,
@@ -333,17 +340,14 @@ export class SupabaseDataService implements IDataService {
             };
           });
           await this.checkSupabase(supabase.from('tasks').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = tasks.map((t) => t.id);
-          await this.checkSupabase(supabase.from('tasks').delete().eq('family_id', familyId).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
         case 'events': {
           const events = data as unknown as CalendarEvent[];
-          if (events.length === 0) {
-            await this.checkSupabase(supabase.from('calendar_events').delete().eq('family_id', familyId));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('calendar_events').delete().eq('family_id', familyId).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = events.map((e) => {
             this.recentLocalMutations.set(`event_${e.id}`, Date.now());
             return {
@@ -363,17 +367,14 @@ export class SupabaseDataService implements IDataService {
             };
           });
           await this.checkSupabase(supabase.from('calendar_events').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = events.map((e) => e.id);
-          await this.checkSupabase(supabase.from('calendar_events').delete().eq('family_id', familyId).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
         case 'habits': {
           const habits = data as unknown as Habit[];
-          if (habits.length === 0) {
-            await this.checkSupabase(supabase.from('habits').delete().eq('family_id', familyId));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('habits').delete().eq('family_id', familyId).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = habits.map((h) => {
             this.recentLocalMutations.set(`habit_${h.id}`, Date.now());
             return {
@@ -398,17 +399,14 @@ export class SupabaseDataService implements IDataService {
             };
           });
           await this.checkSupabase(supabase.from('habits').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = habits.map((h) => h.id);
-          await this.checkSupabase(supabase.from('habits').delete().eq('family_id', familyId).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
         case 'expenses': {
           const expenses = data as unknown as Expense[];
-          if (expenses.length === 0) {
-            await this.checkSupabase(supabase.from('finances_expenses').delete().eq('family_id', familyId));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('finances_expenses').delete().eq('family_id', familyId).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = expenses.map((e) => {
             this.recentLocalMutations.set(`expense_${e.id}`, Date.now());
             return {
@@ -428,17 +426,14 @@ export class SupabaseDataService implements IDataService {
             };
           });
           await this.checkSupabase(supabase.from('finances_expenses').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = expenses.map((e) => e.id);
-          await this.checkSupabase(supabase.from('finances_expenses').delete().eq('family_id', familyId).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
         case 'incomes': {
           const incomes = data as unknown as Income[];
-          if (incomes.length === 0) {
-            await this.checkSupabase(supabase.from('finances_incomes').delete().eq('family_id', familyId));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('finances_incomes').delete().eq('family_id', familyId).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = incomes.map((i) => {
             this.recentLocalMutations.set(`income_${i.id}`, Date.now());
             return {
@@ -458,17 +453,14 @@ export class SupabaseDataService implements IDataService {
             };
           });
           await this.checkSupabase(supabase.from('finances_incomes').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = incomes.map((i) => i.id);
-          await this.checkSupabase(supabase.from('finances_incomes').delete().eq('family_id', familyId).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
         case 'bills': {
           const bills = data as unknown as Bill[];
-          if (bills.length === 0) {
-            await this.checkSupabase(supabase.from('finances_bills').delete().eq('family_id', familyId));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('finances_bills').delete().eq('family_id', familyId).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = bills.map((b) => {
             this.recentLocalMutations.set(`bill_${b.id}`, Date.now());
             return {
@@ -489,17 +481,14 @@ export class SupabaseDataService implements IDataService {
             };
           });
           await this.checkSupabase(supabase.from('finances_bills').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = bills.map((b) => b.id);
-          await this.checkSupabase(supabase.from('finances_bills').delete().eq('family_id', familyId).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
         case 'debts': {
           const debts = data as unknown as Debt[];
-          if (debts.length === 0) {
-            await this.checkSupabase(supabase.from('finances_debts').delete().eq('family_id', familyId));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('finances_debts').delete().eq('family_id', familyId).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = debts.map((d) => {
             this.recentLocalMutations.set(`debt_${d.id}`, Date.now());
             return {
@@ -521,17 +510,14 @@ export class SupabaseDataService implements IDataService {
             };
           });
           await this.checkSupabase(supabase.from('finances_debts').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = debts.map((d) => d.id);
-          await this.checkSupabase(supabase.from('finances_debts').delete().eq('family_id', familyId).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
         case 'budgets': {
           const budgets = data as unknown as Budget[];
-          if (budgets.length === 0) {
-            await this.checkSupabase(supabase.from('finances_budgets').delete().eq('family_id', familyId));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('finances_budgets').delete().eq('family_id', familyId).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = budgets.map((b) => ({
             id: b.id,
             family_id: familyId,
@@ -542,17 +528,14 @@ export class SupabaseDataService implements IDataService {
             updated_at: now,
           }));
           await this.checkSupabase(supabase.from('finances_budgets').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = budgets.map((b) => b.id);
-          await this.checkSupabase(supabase.from('finances_budgets').delete().eq('family_id', familyId).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
         case 'goals': {
           const goals = data as unknown as FinancialGoal[];
-          if (goals.length === 0) {
-            await this.checkSupabase(supabase.from('finances_goals').delete().eq('family_id', familyId));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('finances_goals').delete().eq('family_id', familyId).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = goals.map((g) => ({
             id: g.id,
             family_id: familyId,
@@ -567,8 +550,7 @@ export class SupabaseDataService implements IDataService {
             updated_at: now,
           }));
           await this.checkSupabase(supabase.from('finances_goals').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = goals.map((g) => g.id);
-          await this.checkSupabase(supabase.from('finances_goals').delete().eq('family_id', familyId).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
@@ -590,10 +572,8 @@ export class SupabaseDataService implements IDataService {
               : 'vaccine';
 
           const items = data as unknown as Array<{ id: string; memberId?: string; childId?: string }>;
-          if (items.length === 0) {
-            await this.checkSupabase(supabase.from('health_records').delete().eq('family_id', familyId).eq('record_type', recordType));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('health_records').delete().eq('family_id', familyId).eq('record_type', recordType).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = items.map((item) => {
             this.recentLocalMutations.set(`health_${item.id}`, Date.now());
             return {
@@ -606,8 +586,7 @@ export class SupabaseDataService implements IDataService {
             };
           });
           await this.checkSupabase(supabase.from('health_records').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = items.map((item) => item.id);
-          await this.checkSupabase(supabase.from('health_records').delete().eq('family_id', familyId).eq('record_type', recordType).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
@@ -629,10 +608,8 @@ export class SupabaseDataService implements IDataService {
               : 'reset_mission';
 
           const items = data as unknown as Array<{ id: string }>;
-          if (items.length === 0) {
-            await this.checkSupabase(supabase.from('home_records').delete().eq('family_id', familyId).eq('record_type', recordType));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('home_records').delete().eq('family_id', familyId).eq('record_type', recordType).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = items.map((item) => {
             this.recentLocalMutations.set(`home_${item.id}`, Date.now());
             return {
@@ -643,24 +620,7 @@ export class SupabaseDataService implements IDataService {
               updated_at: now,
             };
           });
-          try {
-            await this.checkSupabase(supabase.from('home_records').upsert(rows, { onConflict: 'family_id,id' }));
-            const ids = items.map((item) => item.id);
-            await this.checkSupabase(supabase.from('home_records').delete().eq('family_id', familyId).eq('record_type', recordType).not('id', 'in', `(${ids.join(',')})`));
-          } catch (homeErr) {
-            if (recordType === 'area') {
-              console.warn('[SupabaseDataService] home_records area fallback, persisting in app_customizations:', homeErr);
-              const customConfig = (this.cachedState.config || {}) as any;
-              customConfig.homeAreas = items;
-              await supabase.from('app_customizations').upsert({
-                family_id: familyId,
-                config: customConfig,
-                updated_at: now,
-              }, { onConflict: 'family_id' });
-            } else {
-              throw homeErr;
-            }
-          }
+          await this.checkSupabase(supabase.from('home_records').upsert(rows, { onConflict: 'family_id,id' }));
           break;
         }
 
@@ -708,10 +668,8 @@ export class SupabaseDataService implements IDataService {
               : 'memory';
 
           const items = data as unknown as Array<{ id: string }>;
-          if (items.length === 0) {
-            await this.checkSupabase(supabase.from('couple_records').delete().eq('family_id', familyId).eq('item_type', itemType));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('couple_records').delete().eq('family_id', familyId).eq('item_type', itemType).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = items.map((item) => {
             this.recentLocalMutations.set(`couple_${item.id}`, Date.now());
             return {
@@ -724,17 +682,14 @@ export class SupabaseDataService implements IDataService {
             };
           });
           await this.checkSupabase(supabase.from('couple_records').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = items.map((item) => item.id);
-          await this.checkSupabase(supabase.from('couple_records').delete().eq('family_id', familyId).eq('item_type', itemType).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
         case 'rewards': {
           const rewards = data as unknown as Reward[];
-          if (rewards.length === 0) {
-            await this.checkSupabase(supabase.from('rewards').delete().eq('family_id', familyId));
-            break;
-          }
+          if (removed.length) await this.checkSupabase(supabase.from('rewards').delete().eq('family_id', familyId).in('id', removed));
+          if (!Array.isArray(data) || !data.length) break;
           const rows = rewards.map((r) => ({
             id: r.id,
             family_id: familyId,
@@ -748,8 +703,7 @@ export class SupabaseDataService implements IDataService {
             updated_at: now,
           }));
           await this.checkSupabase(supabase.from('rewards').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = rewards.map((r) => r.id);
-          await this.checkSupabase(supabase.from('rewards').delete().eq('family_id', familyId).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
@@ -771,6 +725,7 @@ export class SupabaseDataService implements IDataService {
 
         case 'members': {
           const members = data as unknown as FamilyMember[];
+          if (removed.length) await this.checkSupabase(supabase.from('family_members').delete().eq('family_id',familyId).in('id',removed));
           if (members.length === 0) break;
           const rows = members.map((m) => ({
             id: m.id,
@@ -788,8 +743,7 @@ export class SupabaseDataService implements IDataService {
             updated_at: now,
           }));
           await this.checkSupabase(supabase.from('family_members').upsert(rows, { onConflict: 'family_id,id' }));
-          const ids = members.map((m) => m.id);
-          await this.checkSupabase(supabase.from('family_members').delete().eq('family_id', familyId).not('id', 'in', `(${ids.join(',')})`));
+
           break;
         }
 
@@ -800,9 +754,7 @@ export class SupabaseDataService implements IDataService {
           await this.checkSupabase(supabase.from('app_customizations').upsert(
             {
               family_id: familyId,
-              config: this.cachedState.config,
-              theme_preferences: this.cachedState.themePreferences || {},
-              notification_preferences: this.cachedState.notificationPreferences,
+              [key === 'config' ? 'config' : key === 'themePreferences' ? 'theme_preferences' : 'notification_preferences']: data,
               updated_at: now,
             },
             { onConflict: 'family_id' }
@@ -830,12 +782,18 @@ export class SupabaseDataService implements IDataService {
   /**
    * Flushes all pending outbox mutations to Supabase in chronological order
    */
-  public async flushOutbox(): Promise<void> {
+  public flushOutbox(): Promise<void> {
+    this.queue = this.queue.then(() => this.drain()).catch(() => outboxService.setStatus('error'));
+    return this.queue;
+  }
+
+  private async drain(): Promise<void> {
     if (!this.familyId || !supabase || (typeof navigator !== 'undefined' && !navigator.onLine)) {
       return;
     }
 
-    const items = await outboxService.getAll(this.familyId);
+    const scope = this.scope;
+    const items = await outboxService.getAll(scope);
     if (items.length === 0) {
       outboxService.setStatus('synced');
       return;
@@ -843,15 +801,15 @@ export class SupabaseDataService implements IDataService {
 
     outboxService.setStatus('syncing');
 
+    const failed = new Set<string>();
     for (const item of items) {
       try {
-        await this.pushKeyToSupabase(item.key as keyof FullAppState, item.payload as any);
+        if (failed.has(item.key)) continue;
+        if (scope !== this.scope) return;
+        const delta = item.payload as any;
+        await this.pushKeyToSupabase(item.key as keyof FullAppState, delta.changed, delta.removed, item.id);
       } catch (err) {
-        console.warn(`[SupabaseDataService] Fallo al vaciar outbox para ${item.key}:`, err);
-        if (typeof navigator !== 'undefined' && !navigator.onLine) {
-          outboxService.setStatus('offline');
-          return;
-        }
+        failed.add(item.key);
       }
     }
 
@@ -865,121 +823,163 @@ export class SupabaseDataService implements IDataService {
 
   private subscribeToRealtime(familyId: string): void {
     if (!supabase) return;
-    this.disconnectRealtime();
-
+    this.detach();
+    const generation = this.generation;
     const channelName = `family_realtime_${familyId}`;
     const channel = supabase.channel(channelName);
+    const allowed = (payload:any) => {
+      if (generation !== this.generation || !this.currentUser) return false;
+      const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
+      if (row?.family_id !== familyId) return false;
+      return payload.eventType === 'DELETE' || visible(row,this.currentUser.id,this.currentUser.relationship);
+    };
 
+    channel.on('postgres_changes', {event:'*',schema:'public',table:'family_reminders',filter:'family_id=eq.'+familyId},
+      () => { if (generation === this.generation) void this.reconcile(); });
     // 1. Tareas
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'tasks', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleTaskRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleTaskRealtime(payload);
+      }
     );
 
     // 2. Calendario
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'calendar_events', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleCalendarRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleCalendarRealtime(payload);
+      }
     );
 
     // 3. Hábitos
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'habits', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleHabitRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleHabitRealtime(payload);
+      }
     );
 
     // 4. Finanzas (Gastos, Ingresos, Cuentas, Deudas, Presupuestos, Metas)
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'finances_expenses', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleExpenseRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleExpenseRealtime(payload);
+      }
     );
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'finances_incomes', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleIncomeRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleIncomeRealtime(payload);
+      }
     );
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'finances_bills', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleBillRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleBillRealtime(payload);
+      }
     );
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'finances_debts', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleDebtRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleDebtRealtime(payload);
+      }
     );
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'finances_budgets', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleBudgetRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleBudgetRealtime(payload);
+      }
     );
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'finances_goals', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleGoalRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleGoalRealtime(payload);
+      }
     );
 
     // 5. Salud Familiar
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'health_records', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleHealthRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleHealthRealtime(payload);
+      }
     );
 
     // 6. Pareja y Cuqui Time
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'couple_records', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleCoupleRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleCoupleRealtime(payload);
+      }
     );
 
     // 7. Hogar
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'home_records', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleHomeRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleHomeRealtime(payload);
+      }
     );
 
     // 8. Recompensas y Alcancía
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'rewards', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleRewardRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleRewardRealtime(payload);
+      }
     );
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'points_history', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handlePointsHistoryRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handlePointsHistoryRealtime(payload);
+      }
     );
 
     // 9. Integrantes
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'family_members', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleMemberRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleMemberRealtime(payload);
+      }
     );
 
     // 10. Notificaciones dirigidas
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'notifications', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleNotificationRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleNotificationRealtime(payload);
+      }
     );
 
     // 11. Personalización de la app y temas
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'app_customizations', filter: `family_id=eq.${familyId}` },
-      (payload) => this.handleCustomizationsRealtime(payload)
+      (payload) => {
+        if (allowed(payload)) this.handleCustomizationsRealtime(payload);
+      }
     );
 
     channel.subscribe((status) => {
       if (status === 'SUBSCRIBED') {
-        // Realtime channel connected
+        void this.reconcile();
       }
     });
 
@@ -1009,7 +1009,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleTaskRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     // Check if this was a recent local mutation from this device to prevent echo loop
@@ -1072,7 +1072,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleCalendarRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     const localTimestamp = this.recentLocalMutations.get(`event_${row.id}`);
@@ -1130,7 +1130,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleHabitRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     // Strict Privacy enforcement: If habit is private and created by the other adult, ignore
@@ -1202,7 +1202,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleExpenseRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     // Strict Privacy: Personal expenses of the other adult must not appear
@@ -1257,7 +1257,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleIncomeRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     if (row.scope === 'personal' && row.created_by_user_id && row.created_by_user_id !== this.currentUser?.id) {
@@ -1311,7 +1311,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleBillRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     const currentBills = [...this.cachedState.bills];
@@ -1349,7 +1349,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleDebtRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     const currentDebts = [...this.cachedState.debts];
@@ -1388,7 +1388,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleBudgetRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     const currentBudgets = [...this.cachedState.budgets];
@@ -1420,7 +1420,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleGoalRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     const currentGoals = [...this.cachedState.goals];
@@ -1460,7 +1460,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleHealthRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     let key: 'appointments' | 'medications' | 'doseLogs' | 'pediatricQueries' | 'vaccineRecords' = 'vaccineRecords';
@@ -1496,7 +1496,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleCoupleRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     let key:
@@ -1547,7 +1547,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleHomeRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     if (row.record_type === 'reset_session' || this.cachedState.resetSession?.id === row.id) {
@@ -1605,7 +1605,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleNotificationRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row || eventType === 'DELETE') return;
 
     // Dispatch notification to listeners
@@ -1663,7 +1663,7 @@ export class SupabaseDataService implements IDataService {
 
   private handleRewardRealtime(payload: any): void {
     const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     const currentRewards = [...this.cachedState.rewards];
@@ -1699,7 +1699,7 @@ export class SupabaseDataService implements IDataService {
   }
 
   private handleMemberRealtime(payload: any): void {
-    const row = payload.new || payload.old;
+    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
     if (!row) return;
 
     const currentMembers = [...this.cachedState.members];
@@ -1735,13 +1735,13 @@ export class SupabaseDataService implements IDataService {
   // ----------------------------------------------------------------------------
 
   private async fetchRemoteState(familyId: string, currentUserId: string): Promise<FullAppState> {
-    if (!supabase) return this.cachedState;
+    if (!supabase) return this.loadFullState();
 
     const state: FullAppState = { ...this.cachedState };
 
     // Parallel fetch of family tables
     const [
-      membersRes,
+      familyRes, reminderRes, membersRes,
       tasksRes,
       eventsRes,
       habitsRes,
@@ -1758,6 +1758,8 @@ export class SupabaseDataService implements IDataService {
       pointsRes,
       customRes,
     ] = await Promise.all([
+      supabase.from('families').select('name').eq('id',familyId).maybeSingle(),
+      supabase.from('family_reminders').select('*').eq('family_id',familyId),
       supabase.from('family_members').select('*').eq('family_id', familyId),
       supabase.from('tasks').select('*').eq('family_id', familyId),
       supabase.from('calendar_events').select('*').eq('family_id', familyId),
@@ -1776,6 +1778,16 @@ export class SupabaseDataService implements IDataService {
       supabase.from('app_customizations').select('*').eq('family_id', familyId).maybeSingle(),
     ]);
 
+    for (const result of [membersRes,tasksRes,eventsRes,habitsRes,expensesRes,incomesRes,billsRes,debtsRes,budgetsRes,goalsRes,healthRes,coupleRes,homeRes,rewardsRes,pointsRes,customRes]) {
+      if (result.error) throw result.error;
+    }
+    for (const result of [expensesRes,incomesRes,billsRes,debtsRes,budgetsRes,goalsRes,habitsRes]) {
+      result.data = result.data?.filter(row => visible(row,currentUserId,this.currentUser?.relationship || '')) || [];
+    }
+    if (familyRes.data?.name && !customRes.data?.config?.familyName)
+      state.config = {...state.config, familyName: familyRes.data.name};
+    if (reminderRes.data) state.reminders = reminderRes.data.filter(row => visible(row,currentUserId,'')).map(row => ({...row.data,id:row.id}));
+    state.members = [];
     // Members
     if (membersRes.data && membersRes.data.length > 0) {
       state.members = membersRes.data.map((r: any) =>
@@ -2126,302 +2138,14 @@ export class SupabaseDataService implements IDataService {
    */
   private async seedNewFamilyData(familyId: string, user: AuthUser): Promise<void> {
     if (!supabase) return;
-    const now = new Date().toISOString();
-
-    try {
-      // 1. Members
-      const memberRows = initialMembers.map((m) => ({
-        id: m.id,
-        family_id: familyId,
-        name: m.name,
-        role: m.role,
-        relationship: m.relationship,
-        age: m.age || null,
-        birth_date: m.birthDate || null,
-        avatar_color: m.avatarColor,
-        avatar_emoji: m.avatarEmoji,
-        points: m.points || 0,
-        notes: m.notes || null,
-        data: m,
-        updated_at: now,
-      }));
-      await supabase.from('family_members').upsert(memberRows, { onConflict: 'family_id,id' });
-
-      // 2. Initial Tasks
-      const taskRows = initialTasks.map((t) => ({
-        id: t.id,
-        family_id: familyId,
-        title: t.title,
-        description: t.description || null,
-        assigned_to: t.responsibleId || 'family',
-        category_key: t.categoryKey || 'other',
-        priority: t.priority || 'medium',
-        status: t.status || 'pending',
-        due_date: t.date || null,
-        created_by: t.responsibleId || 'family',
-        created_by_user_id: user.id,
-        data: t,
-        updated_at: now,
-      }));
-      await supabase.from('tasks').upsert(taskRows, { onConflict: 'family_id,id' });
-
-      // 3. Initial Events
-      const eventRows = initialEvents.map((e) => ({
-        id: e.id,
-        family_id: familyId,
-        title: e.title,
-        description: e.description || null,
-        date: e.date,
-        time: e.startTime || null,
-        category_key: e.eventTypeKey || 'other',
-        responsible_id: e.memberId || 'family',
-        is_all_day: e.allDay ?? false,
-        created_by: e.memberId || 'family',
-        created_by_user_id: user.id,
-        data: e,
-        updated_at: now,
-      }));
-      await supabase.from('calendar_events').upsert(eventRows, { onConflict: 'family_id,id' });
-
-      // 4. Initial Habits
-      const habitRows = initialHabits.map((h) => ({
-        id: h.id,
-        family_id: familyId,
-        title: h.title,
-        type: h.type,
-        category: h.category,
-        member_id: h.memberId || null,
-        child_id: h.childId || null,
-        is_private: h.isPrivate ?? false,
-        active: h.active ?? true,
-        reminder_enabled: h.reminderEnabled ?? false,
-        reminder_time: h.reminderTime || null,
-        frequency: h.frequency || 'daily',
-        custom_days: h.customDays || [],
-        points: h.points || 0,
-        completed_dates: h.completedDates || [],
-        created_by_user_id: user.id,
-        data: h,
-        updated_at: now,
-      }));
-      await supabase.from('habits').upsert(habitRows, { onConflict: 'family_id,id' });
-
-      // 5. Initial Finances (Expenses, Incomes, Bills, Debts, Budgets, Goals)
-      if (initialExpenses.length > 0) {
-        const expRows = initialExpenses.map((e) => ({
-          id: e.id,
-          family_id: familyId,
-          description: e.description,
-          amount: e.amount,
-          date: e.date,
-          category_key: e.categoryKey,
-          responsible_id: e.responsibleId,
-          payment_method: e.paymentMethod || 'debit',
-          is_recurring: e.isRecurring ?? false,
-          scope: e.scope || 'family',
-          created_by_user_id: user.id,
-          data: e,
-          updated_at: now,
-        }));
-        await supabase.from('finances_expenses').upsert(expRows, { onConflict: 'family_id,id' });
-      }
-
-      if (initialIncomes.length > 0) {
-        const incRows = initialIncomes.map((i) => ({
-          id: i.id,
-          family_id: familyId,
-          source_key: i.sourceKey,
-          description: i.description,
-          amount: i.amount,
-          date: i.date,
-          responsible_id: i.responsibleId,
-          is_recurring: i.isRecurring ?? false,
-          frequency: i.frequency || null,
-          scope: i.scope || 'family',
-          created_by_user_id: user.id,
-          data: i,
-          updated_at: now,
-        }));
-        await supabase.from('finances_incomes').upsert(incRows, { onConflict: 'family_id,id' });
-      }
-
-      if (initialBills.length > 0) {
-        const billRows = initialBills.map((b) => ({
-          id: b.id,
-          family_id: familyId,
-          name: b.name,
-          amount: b.amount,
-          due_date: b.dueDate,
-          category_key: b.categoryKey,
-          responsible_id: b.responsibleId,
-          recurrence: b.recurrence || 'monthly',
-          status: b.status || 'pending',
-          paid_date: b.paidDate || null,
-          scope: b.scope || 'family',
-          created_by_user_id: user.id,
-          data: b,
-          updated_at: now,
-        }));
-        await supabase.from('finances_bills').upsert(billRows, { onConflict: 'family_id,id' });
-      }
-
-      if (initialDebts.length > 0) {
-        const debtRows = initialDebts.map((d) => ({
-          id: d.id,
-          family_id: familyId,
-          name: d.name,
-          creditor: d.creditor,
-          original_amount: d.originalAmount,
-          pending_balance: d.pendingBalance,
-          installment_amount: d.installmentAmount,
-          payment_day: d.paymentDay,
-          frequency: d.frequency || 'monthly',
-          responsible_id: d.responsibleId,
-          notes: d.notes || null,
-          scope: d.scope || 'family',
-          created_by_user_id: user.id,
-          data: d,
-          updated_at: now,
-        }));
-        await supabase.from('finances_debts').upsert(debtRows, { onConflict: 'family_id,id' });
-      }
-
-      if (initialBudgets.length > 0) {
-        const budgetRows = initialBudgets.map((b) => ({
-          id: b.id,
-          family_id: familyId,
-          category_key: b.categoryKey,
-          monthly_limit: b.monthlyLimit,
-          responsible_id: b.responsibleId || 'family',
-          data: b,
-          updated_at: now,
-        }));
-        await supabase.from('finances_budgets').upsert(budgetRows, { onConflict: 'family_id,id' });
-      }
-
-      if (initialGoals.length > 0) {
-        const goalRows = initialGoals.map((g) => ({
-          id: g.id,
-          family_id: familyId,
-          name: g.name,
-          target_amount: g.targetAmount,
-          current_amount: g.currentAmount || 0,
-          target_date: g.targetDate || '',
-          category: g.category || 'family',
-          icon: '🎯',
-          responsible_id: g.responsibleId || 'family',
-          data: g,
-          updated_at: now,
-        }));
-        await supabase.from('finances_goals').upsert(goalRows, { onConflict: 'family_id,id' });
-      }
-
-      // 6. Initial Health Records
-      const healthItems = [
-        ...initialAppointments.map((a) => ({ id: a.id, record_type: 'appointment', member_id: a.memberId || 'family', data: a })),
-        ...initialMedications.map((m) => ({ id: m.id, record_type: 'medication', member_id: m.memberId || 'family', data: m })),
-        ...initialDoseLogs.map((d) => ({ id: d.id, record_type: 'dose_log', member_id: d.memberId || 'family', data: d })),
-        ...initialPediatricQueries.map((q) => ({ id: q.id, record_type: 'pediatric_query', member_id: q.memberId || 'family', data: q })),
-        ...initialVaccines.map((v) => ({ id: v.id, record_type: 'vaccine', member_id: v.memberId || 'family', data: v })),
-      ];
-      if (healthItems.length > 0) {
-        const healthRows = healthItems.map((h) => ({
-          id: h.id,
-          family_id: familyId,
-          record_type: h.record_type,
-          member_id: h.member_id,
-          data: h.data,
-          updated_at: now,
-        }));
-        await supabase.from('health_records').upsert(healthRows, { onConflict: 'family_id,id' });
-      }
-
-      // 7. Initial Home Records
-      const homeItems = [
-        ...initialShoppingItems.map((s) => ({ id: s.id, record_type: 'shopping', data: s })),
-        ...initialCleaningTasks.map((c) => ({ id: c.id, record_type: 'cleaning', data: c })),
-        ...initialMaintenanceTasks.map((m) => ({ id: m.id, record_type: 'maintenance', data: m })),
-        ...DEFAULT_HOME_AREAS.map((a) => ({ id: a.id, record_type: 'area', data: a })),
-        ...initialResetMissions.map((r) => ({ id: r.id, record_type: 'reset_mission', data: r })),
-      ];
-      if (homeItems.length > 0) {
-        const homeRows = homeItems.map((h) => ({
-          id: h.id,
-          family_id: familyId,
-          record_type: h.record_type,
-          data: h.data,
-          updated_at: now,
-        }));
-        await supabase.from('home_records').upsert(homeRows, { onConflict: 'family_id,id' });
-      }
-
-      // 8. Initial Couple Records
-      const coupleItems = [
-        ...initialCoupleCheckIns.map((c) => ({ id: c.id, item_type: 'check_in', data: c })),
-        ...initialCoupleConversations.map((c) => ({ id: c.id, item_type: 'conversation', data: c })),
-        ...initialCoupleDates.map((d) => ({ id: d.id, item_type: 'date', data: d })),
-        ...initialCoupleGestures.map((g) => ({ id: g.id, item_type: 'gesture', data: g })),
-        ...initialCoupleAgreements.map((a) => ({ id: a.id, item_type: 'agreement', data: a })),
-        ...initialCoupleSpiritualItems.map((s) => ({ id: s.id, item_type: 'spiritual', data: s })),
-        ...initialCuquiTimeSessions.map((c) => ({ id: c.id, item_type: 'cuqui_time', data: c })),
-        ...initialCoupleMemories.map((m) => ({ id: m.id, item_type: 'memory', data: m })),
-      ];
-      if (coupleItems.length > 0) {
-        const coupleRows = coupleItems.map((c) => ({
-          id: c.id,
-          family_id: familyId,
-          item_type: c.item_type,
-          data: c.data,
-          created_by_user_id: user.id,
-          updated_at: now,
-        }));
-        await supabase.from('couple_records').upsert(coupleRows, { onConflict: 'family_id,id' });
-      }
-
-      // 9. Initial Rewards & Points
-      if (initialRewards.length > 0) {
-        const rewardRows = initialRewards.map((r) => ({
-          id: r.id,
-          family_id: familyId,
-          title: r.title,
-          description: r.description || null,
-          points_cost: r.pointsCost,
-          category: r.category || 'special',
-          icon: r.icon || '🎁',
-          active: true,
-          data: r,
-          updated_at: now,
-        }));
-        await supabase.from('rewards').upsert(rewardRows, { onConflict: 'family_id,id' });
-      }
-
-      if (initialPointsHistory.length > 0) {
-        const pointsRows = initialPointsHistory.map((p) => ({
-          id: p.id,
-          family_id: familyId,
-          child_id: p.childId,
-          points: p.points,
-          reason: p.description,
-          date: p.date,
-          data: p,
-        }));
-        await supabase.from('points_history').upsert(pointsRows, { onConflict: 'family_id,id' });
-      }
-
-      // 10. Initial Customizations
-      await supabase.from('app_customizations').upsert(
-        {
-          family_id: familyId,
-          config: initialConfig,
-          theme_preferences: {},
-          notification_preferences: initialNotificationPreferences,
-          updated_at: now,
-        },
-        { onConflict: 'family_id' }
-      );
-    } catch (e) {
-      console.warn('[SupabaseDataService] Advertencia sembrando datos iniciales en Supabase:', e);
-    }
+    const adult = initialMembers.find(m => m.id === user.relationship);
+    if (!adult) return;
+    const data = { ...adult, name: user.name, notes: '' };
+    await this.checkSupabase(supabase.from('family_members').upsert({
+      family_id: familyId, id: adult.id, name: user.name, role: adult.role,
+      relationship: adult.relationship, data, points: 0,
+      avatar_color: adult.avatarColor, avatar_emoji: adult.avatarEmoji
+    }, { onConflict: 'family_id,id', ignoreDuplicates: true }));
   }
 }
 

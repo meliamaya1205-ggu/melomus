@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">MELOMUS</string>
+    <string name="title_activity_main">MELOMUS</string>
+    <string name="package_name">app.melomus.hogar</string>
+    <string name="custom_url_scheme">app.melomus.hogar</string>
+</resources>

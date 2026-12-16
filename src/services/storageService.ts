@@ -59,7 +59,10 @@ import {
   initialReminders,
 } from './seedData';
 
-const STORAGE_PREFIX = 'nuestro_hogar_v1_';
+let STORAGE_PREFIX = 'nuestro_hogar_v1_';
+export function selectCache(account?: string) {
+  STORAGE_PREFIX = account ? 'melomus_cloud_' + account + '_' : 'nuestro_hogar_v1_';
+}
 
 export interface FullAppState {
   config: AppCustomizationConfig;
@@ -101,6 +104,7 @@ export interface FullAppState {
 
 function getItem<T>(key: string, defaultValue: T): T {
   try {
+    if (STORAGE_PREFIX.startsWith('melomus_cloud_') && Array.isArray(defaultValue) && key !== 'homeAreas') defaultValue = [] as unknown as T;
     const raw = localStorage.getItem(STORAGE_PREFIX + key);
     if (!raw) return defaultValue;
     return JSON.parse(raw) as T;
@@ -169,7 +173,7 @@ export const storageService = {
       coupleMemories: getItem<CoupleMemory[]>('coupleMemories', initialCoupleMemories),
       reminders: getItem<AppReminder[]>('reminders', initialReminders),
       notificationPreferences: getItem<NotificationPreferencesState>('notificationPreferences', initialNotificationPreferences),
-      themePreferences: themeStorage.getAll(),
+      themePreferences: getItem('themePreferences', STORAGE_PREFIX.startsWith('melomus_cloud_') ? {} : themeStorage.getAll()),
     };
   },
 

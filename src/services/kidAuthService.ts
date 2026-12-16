@@ -25,7 +25,7 @@ function cleanKidToken(raw: string): string {
   if (clean.includes('?') || clean.includes('/')) {
     try {
       const url = new URL(clean.startsWith('http') ? clean : `https://${clean}`);
-      clean = url.searchParams.get('token') || url.searchParams.get('kid_token') || clean;
+      clean = new URLSearchParams(url.hash.split('?')[1]).get('token') || url.searchParams.get('token') || url.searchParams.get('kid_token') || clean;
     } catch {
       // no es una url
     }
@@ -127,6 +127,7 @@ export const kidAuthService = {
     deviceName: string;
     childDetails: KidDeviceInviteDetails;
   }): Promise<{ success: boolean; deviceId?: string; error?: string; message?: string }> {
+    if (!/^[0-9]{4}$/.test(params.pin)) return { success: false, error: 'Ingresa cuatro dígitos.' };
     const cleanToken = cleanKidToken(params.token);
     if (!cleanToken) {
       return { success: false, error: 'Token de vinculación no válido' };
@@ -241,6 +242,7 @@ export const kidAuthService = {
     childName?: string;
     points?: number;
   }> {
+    if (!/^[0-9]{4}$/.test(pin)) return { success: false, error: 'Ingresa cuatro dígitos.' };
     const device = this.getLinkedDevice();
     if (!device) {
       return { success: false, error: 'Dispositivo no vinculado' };

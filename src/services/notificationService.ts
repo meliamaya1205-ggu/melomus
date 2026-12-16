@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import {
   NotificationCategory,
   AnticipationOption,
@@ -117,6 +118,7 @@ export class NotificationService implements INotificationService {
   }
 
   public async registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
+    if (Capacitor.isNativePlatform()) return null;
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
       return null;
     }

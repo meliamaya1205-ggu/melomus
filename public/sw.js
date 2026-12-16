@@ -1,4 +1,4 @@
-const CACHE_NAME = 'melomus-v1';
+const CACHE_NAME = 'melomus-__BUILD__';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -15,9 +15,7 @@ const ASSETS_TO_CACHE = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(ASSETS_TO_CACHE).catch((err) => {
-        console.warn('Algunos recursos no pudieron cachearse durante la instalación:', err);
-      });
+      return cache.addAll(ASSETS_TO_CACHE);
     })
   );
   self.skipWaiting();
@@ -29,7 +27,7 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) => {
       return Promise.all(
         keys.map((key) => {
-          if (key !== CACHE_NAME) {
+          if (key.startsWith('melomus-') && key !== CACHE_NAME) {
             return caches.delete(key);
           }
         })
@@ -41,11 +39,13 @@ self.addEventListener('activate', (event) => {
 
 // Fetch: Network first with Cache fallback
 self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET') return;
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin || event.request.method !== 'GET') return;
+  if (event.request.mode !== 'navigate' && !ASSETS_TO_CACHE.includes(url.pathname)) return;
 
   event.respondWith(
     fetch(event.request).catch(() => {
-      return caches.match(event.request).then((cachedResponse) => {
+      return caches.match(url.pathname, {ignoreVary:true}).then((cachedResponse) => {
         if (cachedResponse) {
           return cachedResponse;
         }

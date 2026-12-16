@@ -332,7 +332,7 @@ export const KidsLinkingScreen: React.FC<KidsLinkingScreenProps> = ({
                 Esperando aprobación de mamá o papá 🌟
               </h2>
               <p className="text-xs text-purple-200/80 max-w-xs mx-auto">
-                Tu PIN ya está guardado en este dispositivo. Por seguridad, mamá o papá deben abrir su aplicación y presionar{' '}
+                Ya recibimos tu solicitud. Por seguridad, mamá o papá deben abrir su aplicación y presionar{' '}
                 <strong className="text-amber-300 font-bold">«Aprobar dispositivo»</strong>.
               </p>
             </div>

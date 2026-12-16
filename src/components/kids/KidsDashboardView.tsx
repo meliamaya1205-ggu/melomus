@@ -46,7 +46,8 @@ export const KidsDashboardView: React.FC<KidsDashboardViewProps> = ({ onLockScre
       if (res.success && res.data) {
         setData(res.data);
       } else {
-        setActionError(res.error || 'No se pudieron cargar los datos.');
+        setData(null);
+        onLockScreen();
       }
     } catch {
       setActionError('Error de conexión al cargar el panel infantil.');

@@ -6,7 +6,7 @@
  * 
  * Features:
  * 1. Survives page reloads, PWA backgrounding, and browser restarts.
- * 2. Deduplicates / coalesces mutations on the same collection key to avoid redundant server round-trips.
+ * 2. Keeps ordered, per-account changes until each write is acknowledged.
  * 3. Provides reactive listeners for outbox state changes.
  * 4. Automatically triggers processing when network connectivity is restored ('online' event).
  */
@@ -31,6 +31,7 @@ const STORE_NAME = 'sync_outbox';
 const FALLBACK_KEY = 'melomus_sync_outbox_fallback';
 
 class OutboxService {
+  private lastTime = 0;
   private db: IDBDatabase | null = null;
   private isDbReady = false;
   private dbInitPromise: Promise<boolean> | null = null;
@@ -130,15 +131,13 @@ class OutboxService {
   // --------------------------------------------------------------------------
 
   /**
-   * Enqueues or updates a pending state slice mutation for a family.
-   * If a mutation for the same (familyId, key) is already pending, it updates
-   * the payload in place to prevent duplicate server roundtrips.
+   * Enqueue a separate operation so an earlier response cannot discard a later edit.
    */
   public async enqueue(familyId: string, key: string, payload: unknown): Promise<OutboxItem> {
     await this.initDb();
 
-    const timestamp = Date.now();
-    const id = `op_${familyId}_${key}`;
+    const timestamp = this.lastTime = Math.max(Date.now(), this.lastTime + 1);
+    const id = `op_${familyId}_${key}_${crypto.randomUUID()}`;
 
     const item: OutboxItem = {
       id,
@@ -213,6 +212,8 @@ class OutboxService {
       items = this.getFallbackItems();
     }
 
+    const byId = new Map([...this.getFallbackItems(), ...items].map(item => [item.id,item]));
+    items = [...byId.values()];
     if (familyId) {
       items = items.filter((i) => i.familyId === familyId);
     }

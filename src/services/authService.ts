@@ -1,3 +1,4 @@
+import { linkOrigin } from '../services/links';
 import { supabase, isSupabaseConfigured } from './supabaseClient';
 import { AuthUser, FamilyAccount, PrimaryAdultRelationship } from '../types/auth';
 
@@ -48,6 +49,22 @@ function setLocalStoredUser(user: AuthUser | null): void {
   } catch (e) {
     console.error('Error saving local auth session:', e);
   }
+}
+
+const pending = new Map<string, Promise<void>>();
+async function completeRegistration(user: {id:string; user_metadata: Record<string,any>}) {
+  const client = supabase;
+  const meta = user.user_metadata;
+  if (!client || !meta?.pending_family || !['mama','papa'].includes(meta.relationship)) return;
+  if (!pending.has(user.id)) pending.set(user.id, (async () => {
+    const profile = await client.from('profiles').select('id').eq('id',user.id).maybeSingle();
+    if (profile.error || profile.data) return;
+    const result = await client.rpc('register_primary_adult', {
+      p_name: meta.name, p_relationship: meta.relationship, p_family_name: meta.pending_family
+    });
+    if (result.error) throw result.error;
+  })().finally(()=>pending.delete(user.id)));
+  await pending.get(user.id);
 }
 
 export const authService = {
@@ -114,6 +131,7 @@ export const authService = {
           data: {
             name: params.name,
             relationship: params.relationship,
+            pending_family: params.familyName || "Nuestra Familia",
           },
         },
       });
@@ -134,6 +152,7 @@ export const authService = {
         };
       }
 
+      if (!authData.session) return {success:false, error:'Confirma tu correo y luego inicia sesión para completar el registro.'};
       // If session is immediately active (email confirmation disabled in dev/staging)
       // or after confirmation, register the family and profile atomically
       const { data: rpcData, error: rpcError } = await supabase.rpc('register_primary_adult', {
@@ -142,10 +161,10 @@ export const authService = {
         p_family_name: params.familyName || 'Nuestra Familia',
       });
 
-      if (rpcError) {
+      if (rpcError || !rpcData?.family_id) {
         return {
           success: false,
-          error: rpcError.message,
+          error: rpcError?.message || 'No se pudo confirmar la creación de la familia.',
         };
       }
 
@@ -238,6 +257,7 @@ export const authService = {
         };
       }
 
+      await completeRegistration(authData.user);
       // Fetch user profile
       const { data: profile, error: profileError } = await supabase
         .from('profiles')
@@ -308,7 +328,7 @@ export const authService = {
   async signOut(): Promise<void> {
     setLocalStoredUser(null);
     if (supabase) {
-      await supabase.auth.signOut();
+      await supabase.auth.signOut({scope:'local'});
     }
   },
 
@@ -324,7 +344,7 @@ export const authService = {
 
     try {
       const { error } = await supabase.auth.resetPasswordForEmail(email, {
-        redirectTo: `${window.location.origin}/?reset_password=true`,
+        redirectTo: `${linkOrigin}/?reset_password=true`,
       });
 
       if (error) {
@@ -376,6 +396,7 @@ export const authService = {
     try {
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) return null;
+      await completeRegistration(user);
 
       const { data: profile } = await supabase
         .from('profiles')
@@ -424,7 +445,7 @@ export const authService = {
         };
       }
 
-      const inviteUrl = `${window.location.origin}/invite?token=${data.token}`;
+      const inviteUrl = `${linkOrigin}/invite#/?token=${encodeURIComponent(data.token)}`;
 
       return {
         success: true,
@@ -450,7 +471,7 @@ export const authService = {
     if (clean.includes('?') || clean.includes('/')) {
       try {
         const url = new URL(clean.startsWith('http') ? clean : `https://${clean}`);
-        clean = url.searchParams.get('vincular') || url.searchParams.get('token') || url.searchParams.get('invite') || clean;
+        clean = new URLSearchParams(url.hash.split('?')[1]).get('token') || url.searchParams.get('vincular') || url.searchParams.get('token') || url.searchParams.get('invite') || clean;
       } catch {
         // No es una URL válida, conservar token limpio
       }
@@ -597,7 +618,7 @@ export const authService = {
         return { success: false, error: errorMsg };
       }
 
-      // 2. Claim co-admin link to associate directly to the target family
+      if (!authData.session) return {success:false,error:'Confirma tu correo y vuelve a abrir la invitación.'};
       const { data: claimData, error: claimError } = await supabase.rpc('claim_coadmin_link', {
         p_token: params.inviteToken,
         p_name: params.name,
@@ -677,6 +698,9 @@ export const authService = {
       const { data: sessionData } = await supabase.auth.getSession();
       const currentAuthUser = sessionData?.session?.user;
 
+      if (currentAuthUser && cleanEmail && currentAuthUser.email?.toLowerCase() !== cleanEmail) {
+        return {success:false,error:'El correo no coincide con la sesión activa. Cierra sesión antes de vincular otra cuenta.'};
+      }
       if (currentAuthUser) {
         const { data: claimData, error: claimError } = await supabase.rpc('claim_coadmin_link', {
           p_token: cleanToken,
@@ -839,12 +863,7 @@ export const authService = {
       }
 
       // Asegurar sesión activa si la creación fue exitosa
-      if (!signUpData.session) {
-        await supabase.auth.signInWithPassword({
-          email: cleanEmail,
-          password: params.password,
-        });
-      }
+      if (!signUpData.session) return {success:false, error:'Confirma tu correo y vuelve a abrir la invitación.'};
 
       // Reclamar vínculo coadministrador en la familia
       const { data: claimData, error: claimError } = await supabase.rpc('claim_coadmin_link', {
@@ -912,13 +931,9 @@ export const authService = {
       return { unsubscribe: () => {} };
     }
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, session) => {
-      if (session?.user) {
-        const user = await this.getCurrentUser();
-        callback(user);
-      } else {
-        callback(null);
-      }
+    // Login and registration finish their own profile transactions. Avoid re-entering Auth under its lock.
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event) => {
+      if (event === 'SIGNED_OUT') callback(null);
     });
 
     return {

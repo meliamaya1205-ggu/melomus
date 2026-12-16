@@ -17,7 +17,7 @@ function cleanTokenFromInput(input: string): string {
   try {
     if (clean.includes('?') || clean.includes('/')) {
       const url = new URL(clean.startsWith('http') ? clean : `https://${clean}`);
-      clean = url.searchParams.get('vincular') || url.searchParams.get('token') || clean;
+      clean = new URLSearchParams(url.hash.split('?')[1]).get('token') || url.searchParams.get('vincular') || url.searchParams.get('token') || clean;
     }
   } catch {
     // not a full url, keep clean

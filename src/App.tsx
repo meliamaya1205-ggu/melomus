@@ -133,7 +133,7 @@ const ThemedApp: React.FC = () => {
     authenticatedUser,
     isAuthLoading,
     inviteToken,
-    handleAuthSuccess,
+    handleAuthSuccess, logoutAuthUser,
   } = useFamily();
 
   // Check if current device / URL should run in dedicated Kids mode
@@ -160,9 +160,14 @@ const ThemedApp: React.FC = () => {
     return (
       <KidsAppView
         onExitToAdult={() => {
+          if (authenticatedUser) {
+            void logoutAuthUser().then(() => location.replace('/'));
+            return;
+          }
           setIsKidsView(false);
           const url = new URL(window.location.href);
           url.pathname = '/';
+          url.hash = '';
           url.searchParams.delete('token');
           url.searchParams.delete('kid_token');
           window.history.pushState({}, '', url.toString());
