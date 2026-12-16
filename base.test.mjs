@@ -35,7 +35,7 @@ try{
  insert into tasks(id,family_id,title,assigned_to,data) select 'A',family_id,'Leer','kid','{}' from kid_devices;
  insert into tasks(id,family_id,title,assigned_to,data) select 'B',family_id,'Privada','family','{"isPrivate":true}' from kid_devices;
  `)
- for(const name of ['family_reminders','kids_pin','finance_privacy'])await db.exec(readFileSync('supabase/migrations/20261216_'+name+'.sql','utf8'))
+ for(const name of ['family_reminders','kids_pin','finance_privacy'])await db.exec(readFileSync('supabase/migrations/'+{family_reminders:'20261216223754',finance_privacy:'20261216223759',kids_pin:'20261216223805'}[name]+'_melomus_'+name+'.sql','utf8'))
  const result=async sql=>(await db.query('select '+sql+' as result')).rows[0].result
  const verify=pin=>result("verify_kid_pin('00000000-0000-0000-0000-000000000001','device',"+pin+")")
  const dashboard=()=>result("get_kid_dashboard_data('00000000-0000-0000-0000-000000000001','device')")
